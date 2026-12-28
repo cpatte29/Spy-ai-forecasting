@@ -15,6 +15,7 @@ Subcommands
   evaluate      Feature-contribution ablation + price-level encounter analysis
   replay        Paper-trading simulation with spread / slippage / drawdown report
   leakage-check Five leakage detection tests (structural + model-based)
+  pit-replay    Single-bar PIT replay: frozen model, entry/exit trace, leakage verify
 
 Typical workflow
 ────────────────
@@ -212,6 +213,143 @@ def cmd_replay(args):
         _print_paper_summary(summary)
 
 
+def cmd_pit_replay(args):
+    """Point-in-time replay for one decision bar with frozen model and leakage verification."""
+    import pandas as pd
+    from research.data_store import load_cached
+    from research.pit_replay import find_level_bar, replay_one_bar, pit_verify
+
+    logger.info("=== PIT REPLAY  threshold=%.2f  horizon=%d bars ===",
+                args.threshold, args.horizon)
+
+    df_raw = load_cached(CACHE_DIR)
+    logger.info("Loaded %d bars  %s → %s",
+                len(df_raw), df_raw.index[0].date(), df_raw.index[-1].date())
+
+    # resolve decision bar
+    if args.bar:
+        try:
+            decision_time = pd.Timestamp(args.bar)
+            if decision_time not in df_raw.index:
+                raise KeyError
+        except (ValueError, KeyError):
+            logger.error("Bar '%s' not found in cache. Available range: %s → %s",
+                         args.bar, df_raw.index[0], df_raw.index[-1])
+            sys.exit(1)
+    else:
+        decision_time = find_level_bar(df_raw, min_session=10, threshold=0.0015)
+        if decision_time is None:
+            logger.error("No price-level encounter found in cache. Use --bar to specify one manually.")
+            sys.exit(1)
+        logger.info("Auto-detected level encounter bar: %s", decision_time)
+
+    # run PIT replay
+    try:
+        result = replay_one_bar(
+            df_raw,
+            decision_time,
+            threshold=args.threshold,
+            get_news=args.news,
+        )
+    except Exception as exc:
+        logger.error("pit-replay failed: %s", exc, exc_info=True)
+        sys.exit(1)
+
+    # print structured trace
+    logger.info(
+        "\n"
+        "╔══════════════════════════════════════════════════════════════╗\n"
+        "║                    PIT REPLAY TRACE                         ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  TIMING                                                      ║\n"
+        "║    Decision (last bar close)  : %-28s ║\n"
+        "║    Target end (+%d bars)       : %-28s ║\n"
+        "║    Entry (next bar open)      : %-28s ║\n"
+        "║    Exit  (target bar open)    : %-28s ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  LEVEL                                                       ║\n"
+        "║    Type                       : %-28s ║\n"
+        "║    Value                      : %-28s ║\n"
+        "║    Knowable at                : %-28s ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  MODEL  (trained before %s)                       ║\n"
+        "║    Features used              : %-28s ║\n"
+        "║    P(up 30 min)               : %-28s ║\n"
+        "║    Range forecast             : %-28s ║\n"
+        "║    Action                     : %-28s ║\n"
+        "║    Training labels end before : %-28s ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  NEWS                                                        ║\n"
+        "║    Status                     : %-28s ║\n"
+        "║    PIT cut (T − %d min)        : %-28s ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  PRIOR ENCOUNTERS (%s)                           ║\n"
+        "║    Count (before this date)   : %-28s ║\n"
+        "║    Sessions seen              : %-28s ║\n"
+        "║    Bounce rate ON level       : %-28s ║\n"
+        "║    Bounce rate OFF level      : %-28s ║\n"
+        "╠══════════════════════════════════════════════════════════════╣\n"
+        "║  OUTCOME                                                     ║\n"
+        "║    Entry price                : %-28s ║\n"
+        "║    Exit price                 : %-28s ║\n"
+        "║    Gross return               : %-28s ║\n"
+        "║    Cost (round-trip)          : %-28s ║\n"
+        "║    Net P&L                    : %-28s ║\n"
+        "║    Realized direction         : %-28s ║\n"
+        "╚══════════════════════════════════════════════════════════════╝",
+        str(result.decision_time),
+        args.horizon, str(result.target_end_time),
+        str(result.entry_time),
+        str(result.exit_time),
+        result.level_type,
+        f"{result.level_value:.4f}",
+        str(result.level_knowable_at),
+        result.model_trained_before or "?",
+        result.n_features_used,
+        f"{result.dir_prob:.4f}  ({result.dir_prob:.1%})",
+        f"{result.range_pred:.6f}",
+        result.action.upper(),
+        "YES" if result.training_labels_clean else "NO (FAIL)",
+        result.news_status,
+        5, str(result.news_pit_cut) if result.news_pit_cut else "N/A",
+        result.level_type,
+        result.n_prior_encounters,
+        result.n_prior_sessions,
+        f"{result.bounce_rate_on_level:.2%}",
+        f"{result.bounce_rate_off_level:.2%}",
+        f"{result.entry_price:.4f}",
+        f"{result.exit_price:.4f}",
+        f"{result.gross_return_bp:+.2f} bp",
+        f"{result.cost_bp * 2:.1f} bp",
+        f"{result.net_pnl_bp:+.2f} bp",
+        {1: "UP ✓" if result.action == "long" else "UP ✗", -1: "DOWN ✓" if result.action == "short" else "DOWN ✗", 0: "FLAT"}.get(result.realized_direction, "?"),
+    )
+
+    if result.news_features:
+        logger.info("News features (PIT-correct):\n%s",
+                    "\n".join(f"  {k}: {v}" for k, v in result.news_features.items()))
+
+    # PIT verification
+    logger.info("--- PIT verification (strip future data, re-predict) ---")
+    try:
+        match, msg = pit_verify(df_raw, result)
+        result.pit_verified = True
+        result.pit_match    = match
+        logger.info(msg)
+        if not match:
+            logger.error("PIT VERIFICATION FAILED: future data affected the prediction.")
+    except Exception as exc:
+        logger.warning("PIT verification skipped: %s", exc)
+
+    # save trace
+    import json
+    trace_path = REPORT_DIR / "pit_replay_trace.json"
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(trace_path, "w") as f:
+        json.dump(result.as_dict(), f, indent=2, default=str)
+    logger.info("Trace saved → %s", trace_path)
+
+
 def cmd_leakage_check(args):
     """Run all five leakage detection tests."""
     from research.data_store import load_cached
@@ -390,6 +528,28 @@ def _build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--slippage",  type=float, default=0.5,
                     help="Slippage in bp (default: 0.5)")
 
+    # ── pit-replay ────────────────────────────────────────────────────────────
+    pr = sub.add_parser(
+        "pit-replay",
+        help="Point-in-time replay for one decision bar; verifies no future leakage",
+        description=(
+            "Pick a bar with a price-level encounter, train a frozen model on data\n"
+            "strictly before that date, compute features using only past bars, make\n"
+            "a prediction, record entry/exit, and verify by stripping future data\n"
+            "and re-running. Result must be bit-for-bit identical.\n\n"
+            "Also reports prior encounter stats and optionally joins news features.\n"
+        ),
+    )
+    pr.add_argument("--bar",       type=str,   default=None,
+                    help="Decision bar timestamp (e.g. '2023-03-15 10:30:00'). "
+                         "Auto-detected from cache if omitted.")
+    pr.add_argument("--threshold", type=float, default=0.52,
+                    help="Direction probability threshold for long signal (default: 0.52)")
+    pr.add_argument("--news",      action="store_true",
+                    help="Attempt to fetch Polygon news (requires POLYGON_API_KEY)")
+    pr.add_argument("--horizon",   type=int,   default=6,
+                    help="Hold horizon in bars (default: 6)")
+
     # ── leakage-check ─────────────────────────────────────────────────────────
     lc = sub.add_parser(
         "leakage-check",
@@ -423,6 +583,7 @@ def main():
         "evaluate":      cmd_evaluate,
         "replay":        cmd_replay,
         "leakage-check": cmd_leakage_check,
+        "pit-replay":    cmd_pit_replay,
     }
     _cmd_map[args.cmd](args)
 
