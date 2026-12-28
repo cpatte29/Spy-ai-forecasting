@@ -57,7 +57,7 @@ def train_direction_model(
     model = lgb.LGBMClassifier(n_estimators=n_estimators, **p)
 
     callbacks = [lgb.early_stopping(early_stop, verbose=False),
-                 lgb.log_evaluation(period=50)]
+                 lgb.log_evaluation(period=0)]
 
     model.fit(
         X_train, y_train,

@@ -201,68 +201,20 @@ def _opening_range(df: pd.DataFrame, n_bars: int) -> tuple[pd.Series, pd.Series]
 
 def _prior_day_context(df: pd.DataFrame) -> dict[str, pd.Series]:
     """
-    Compute 9 overnight-gap and prior-day reference-level features.
+    Compute overnight-gap and prior-day reference-level features.
+
+    Calendar correctness
+    ─────────────────────
+    Uses the NYSE exchange calendar (via research.exchange_calendar) so that
+    "prior session" respects market holidays.  For example:
+      • Jan 17, 2023 (Tuesday after MLK Day) → prior = Jan 13, 2023 (Friday)
+      • Apr 10, 2023 (Monday after Good Friday) → prior = Apr 6, 2023 (Thursday)
+
+    If exchange_calendars is unavailable, falls back to calendar-day shift(1)
+    with a one-time warning.
 
     All features are strictly causal: they use only data from the prior
-    calendar session (which closed before today's open).  The first calendar
-    day in df will have NaN values for all 9 outputs — downstream dropna()
-    removes those rows automatically.
-
-    Per-session constants (same value for every bar in a given day)
-    ───────────────────────────────────────────────────────────────
-    overnight_gap_pct     (session_open − prior_close) / prior_close
-                          Positive = gap up; negative = gap down.
-
-    prior_day_range       (prior_high − prior_low) / prior_close
-                          Normalised prior-session price range.
-
-    prior_day_trend       +1 prior day bullish (close > open)
-                          −1 prior day bearish
-                           0 flat
-
-    opened_in_prior_range 1 if today's session open ∈ [prior_low, prior_high]
-                          0 if the session opened with a true gap outside the
-                          prior range.
-
-    Per-bar variables (change each bar as price moves)
-    ───────────────────────────────────────────────────
-    dist_prior_high       (close − prior_high) / close
-                          Positive = above prior high (breakout).
-                          Negative = below prior high (resistance overhead).
-
-    dist_prior_low        (close − prior_low) / close
-                          Positive = above prior low (support intact).
-                          Negative = below prior low (breakdown).
-
-    dist_prior_close      (close − prior_close) / close
-                          Signed distance from the prior close reference.
-
-    prior_close_reclaimed 1 if current close ≥ prior close; 0 otherwise.
-                          Turns on once price reclaims that level intraday.
-
-    gap_fill_pct          Fraction of the overnight gap recovered so far.
-                          Formula: (close − session_open) / (prior_close − session_open)
-                            0 = price is still at the session open (no fill)
-                            1 = price has returned to prior close (fully filled)
-                          Positive values mean filling a gap-up (price drifted down).
-                          Negative values mean the gap is extending.
-                          Clamped to [−2, 2]; set to 0 when gap ≈ 0.
-
-    prior_day_vwap_distance (close − prior_vwap) / close
-                          Distance from prior session's cumulative VWAP (at close).
-                          Computed entirely from OHLCV; no external column needed.
-
-    Extension constants (one value per session)
-    ─────────────────────────────────────────────
-    prior_day_return_pct  (prior_close − prior_open) / prior_open
-                          Signed magnitude of the prior session's return.
-                          Positive = prior day up; negative = prior day down.
-                          More informative than prior_day_trend (±1 only).
-
-    opened_above_prior_high_flag  1 if session_open > prior_high (gap-up breakout)
-    opened_below_prior_low_flag   1 if session_open < prior_low  (gap-down breakdown)
-                          Together with opened_in_prior_range these three flags
-                          partition every session into exactly one gap category.
+    trading session (which closed before today's open).
     """
     close    = df["close"]
     date_key = df.index.normalize()   # DatetimeIndex of each bar's calendar date
@@ -274,11 +226,41 @@ def _prior_day_context(df: pd.DataFrame) -> dict[str, pd.Series]:
     daily_close  = grp["close"].last()
     daily_open   = grp["open"].first()   # session open price
 
-    # ── Prior-day shift (index = current date, value = prior date's stat) ─────
-    prior_high   = daily_high.shift(1)
-    prior_low    = daily_low.shift(1)
-    prior_close  = daily_close.shift(1)
-    prior_open   = daily_open.shift(1)
+    # ── Calendar-aware prior-session shift ────────────────────────────────────
+    # Build a date→prior_date mapping that skips NYSE holidays.
+    try:
+        import sys
+        from pathlib import Path as _Path
+        sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+        from research.exchange_calendar import build_prior_session_map
+        prior_map = build_prior_session_map(df)
+
+        def _shift_via_calendar(daily_series: pd.Series) -> pd.Series:
+            """Shift a date-indexed daily series by one TRADING session."""
+            # Build a lookup: datetime.date → value (normalize key type)
+            val_lookup = {k.date(): v for k, v in daily_series.items()}
+            shifted_values = [
+                val_lookup.get(prior_map.get(d.date()), np.nan)
+                for d in daily_series.index
+            ]
+            return pd.Series(shifted_values, index=daily_series.index)
+
+        prior_high  = _shift_via_calendar(daily_high)
+        prior_low   = _shift_via_calendar(daily_low)
+        prior_close = _shift_via_calendar(daily_close)
+        prior_open  = _shift_via_calendar(daily_open)
+
+    except (ImportError, Exception) as _e:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "exchange_calendar unavailable (%s); falling back to calendar-day shift. "
+            "Prior-session features will be WRONG for days after holidays.",
+            _e,
+        )
+        prior_high  = daily_high.shift(1)
+        prior_low   = daily_low.shift(1)
+        prior_close = daily_close.shift(1)
+        prior_open  = daily_open.shift(1)
 
     # ── Broadcast daily → bar level ───────────────────────────────────────────
     def _to_bar(daily: pd.Series) -> pd.Series:
